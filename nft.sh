@@ -246,11 +246,56 @@ do_delete() {
 }
 
 do_diagnose() {
-    echo -e "\n--- 系统自检 ---"
-    [[ $(sysctl -n net.ipv4.ip_forward) -eq 1 ]] && info "IP转发: 正常" || err "IP转发: 未开启"
-    [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "bbr" ]] && info "加速算法: BBR" || warn "加速算法: Cubic"
-    if systemctl is-active --quiet nftables; then info "服务状态: 运行中"; else err "服务状态: 停止"; fi
-    nft list table ip ${TABLE_NAME} &>/dev/null && info "规则表: 已加载" || warn "规则表: 未加载"
+    echo -e "\n${BLUE}========================================${NC}"
+    echo -e "           链路健康与互通性自检"
+    echo -e "${BLUE}========================================${NC}"
+
+    # 1. 基础环境检查
+    [[ $(sysctl -n net.ipv4.ip_forward) -eq 1 ]] && info "内核转发: OK" || err "内核转发: 未开启 (CRITICAL)"
+    [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "bbr" ]] && info "拥塞算法: BBR (已开启)" || warn "拥塞算法: Cubic (建议开启 BBR)"
+    systemctl is-active --quiet nftables && info "服务状态: 运行中" || err "服务状态: 已停止"
+
+    # 2. 规则表检查
+    if nft list table ip ${TABLE_NAME} &>/dev/null; then
+        local count=$(nft list table ip ${TABLE_NAME} | grep -c "dnat")
+        info "已加载规则: $((count / 2)) 组 (TCP+UDP 镜像)"
+    else
+        err "规则表: 未加载到内核"
+    fi
+
+    # 3. 核心探测：目标互通性探测 (TCP)
+    echo -e "\n${YELLOW}--- 目标连通性探测 (由当前机器发起) ---${NC}"
+    load_rules
+    if [[ ${#RULES[@]} -eq 0 ]]; then
+        info "无转发规则，跳过探测。"
+    else
+        local rule lport dip dport
+        for rule in "${RULES[@]}"; do
+            IFS='|' read -r lport dip dport <<< "$rule"
+            
+            # --- TCP 探测 ---
+            printf "[TCP] %s:%s " "$dip" "$dport"
+            if timeout 2 bash -c "</dev/tcp/${dip}/${dport}" 2>/dev/null; then
+                printf "${GREEN}成功 (握手完成)${NC}\n"
+            else
+                printf "${RED}失败 (连接超时/被拒)${NC}\n"
+            fi
+
+            # --- UDP 探测 (系统管理员的难点) ---
+            # UDP 是无连接的，nc -zvu 往往不准，只能通过发送数据包并观察 ICMP 错误判断
+            printf "[UDP] %s:%s " "$dip" "$dport"
+            if command -v nc &>/dev/null; then
+                if nc -zvu -w 2 "$dip" "$dport" 2>&1 | grep -qi "succeeded"; then
+                    printf "${GREEN}大概率通 (接收到响应)${NC}\n"
+                else
+                    printf "${YELLOW}不可知 (UDP无连接特性，请实测业务)${NC}\n"
+                fi
+            else
+                printf "${YELLOW}未安装nc，跳过UDP探测${NC}\n"
+            fi
+        done
+    fi
+    echo -e "${BLUE}========================================${NC}\n"
 }
 
 # ============== 脚本入口 ==============
